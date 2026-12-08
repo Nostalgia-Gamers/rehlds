@@ -36,6 +36,10 @@ const int MAX_DECALS = 512;
 
 #define DECAL_EXTRASIZE sizeof(texture_t) - sizeof(miptex_t)
 
+// Upper bound for the single lump of a custom decal (spray). The largest valid one, 256x256 with
+// all mips and a full palette, is about 86 KB, so this leaves a generous margin
+#define MAX_CUSTOM_DECAL_LUMP_SIZE (256 * 1024)
+
 typedef struct decalname_s
 {
 	char name[16];

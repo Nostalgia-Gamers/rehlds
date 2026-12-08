@@ -113,6 +113,13 @@ qboolean Draw_CustomCacheWadInit(int cacheMax, cachewad_t *wad, void *raw, int n
 {
 	lumpinfo_t *lump_p;
 	wadinfo_t header;
+#ifdef REHLDS_FIXES
+	if (nFileSize < (int)(sizeof(wadinfo_t) + sizeof(lumpinfo_t)))
+	{
+		Con_Printf("Custom file is too small ( %i bytes )\n", nFileSize);
+		return FALSE;
+	}
+#endif
 	header = *(wadinfo_t *)raw;
 	if (*(uint32 *)header.identification != MAKEID('W', 'A', 'D', '3'))
 	{
@@ -148,12 +155,23 @@ qboolean Draw_CustomCacheWadInit(int cacheMax, cachewad_t *wad, void *raw, int n
 		Con_Printf("Custom file has bogus lump size %i\n", lump_p->size);
 		return FALSE;
 	}
+#ifdef REHLDS_FIXES
+	// Signed compare: the original one was unsigned, letting a negative offset through
+	if (lump_p->filepos < (int)sizeof(wadinfo_t))
+#else
 	if (lump_p->filepos < sizeof(wadinfo_t))
+#endif
 	{
 		Con_Printf("Custom file has bogus lump offset %i\n", lump_p->filepos);
 		return FALSE;
 	}
+#ifdef REHLDS_FIXES
+	// 12 <= filepos and 1 <= infotableofs here, so the subtraction can't overflow,
+	// unlike the original (size + filepos) which wrapped negative for size near INT_MAX
+	if (lump_p->size > header.infotableofs - lump_p->filepos || lump_p->size > MAX_CUSTOM_DECAL_LUMP_SIZE)
+#else
 	if (lump_p->size + lump_p->filepos > header.infotableofs)
+#endif
 	{
 		Con_Printf("Custom file has bogus lump %i\n", 0);
 		return FALSE;
@@ -727,6 +745,14 @@ qboolean Draw_ValidateCustomLogo(cachewad_t *wad, unsigned char *data, lumpinfo_
 		return FALSE;
 	}
 
+#ifdef REHLDS_FIXES
+	if (lump->size < (int)sizeof(miptex_t))
+	{
+		Con_Printf("%s: Bad cached wad size %i on %s\n", __func__, lump->size, wad->name);
+		return FALSE;
+	}
+#endif
+
 	tex = *(texture_t *)data;
 	mip = (miptex_t *)(data + wad->cacheExtra);
 
@@ -767,7 +793,21 @@ qboolean Draw_ValidateCustomLogo(cachewad_t *wad, unsigned char *data, lumpinfo_
 	if ((unsigned)(size + sizeof(miptex_t)) >= (unsigned)(lump->size + wad->cacheExtra))
 	{
 		Con_Printf("%s: Bad cached wad size %i/%i on %s\n", __func__, size + sizeof(miptex_t), lump->size + wad->cacheExtra, wad->name);
+#ifdef REHLDS_FIXES
+		return FALSE;
+#endif
 	}
+
+#ifdef REHLDS_FIXES
+	// Draw_MiptexTexture reads the palette size (2 bytes) and the full 256-color palette (768 bytes)
+	// right after the mip data, starting at offsets[0]: all of that must lie inside the lump
+	if (LittleLong(tmp.offsets[0]) < (int)sizeof(miptex_t) ||
+		(int64)LittleLong(tmp.offsets[0]) + size + 2 + 256 * 3 > (int64)lump->size)
+	{
+		Con_Printf("%s: Bad cached wad mip offset %i on %s\n", __func__, LittleLong(tmp.offsets[0]), wad->name);
+		return FALSE;
+	}
+#endif
 
 	paloffset = size + sizeof(miptex_t);
 	palettesize = *(u_short *)(data + wad->cacheExtra + paloffset); // Get palette size
@@ -813,6 +853,16 @@ qboolean Draw_CacheLoadFromCustom(char *clean, cachewad_t *wad, void *raw, int r
 
 	}
 	pLump = &wad->lumps[idx];
+#ifdef REHLDS_FIXES
+	// Never trust the lump: it may come from anywhere (an upload, an HPAK entry), and an
+	// unbounded size overflows the allocation size below and the copy after it
+	if (pLump->size < 1 || pLump->size > MAX_CUSTOM_DECAL_LUMP_SIZE ||
+		pLump->filepos < 0 || pLump->filepos > rawsize - pLump->size)
+	{
+		Con_Printf("%s: Bad custom lump (size %i, offset %i, file size %i) in %s\n", __func__, pLump->size, pLump->filepos, rawsize, wad->name);
+		return FALSE;
+	}
+#endif
 	buf = (byte *)Cache_Alloc(&pic->cache, wad->cacheExtra + pLump->size + 1, clean);
 	if (!buf)
 		Sys_Error("%s: not enough space for %s in %s", __func__, clean, wad->name);
