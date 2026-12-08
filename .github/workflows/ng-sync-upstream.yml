@@ -1,0 +1,66 @@
+name: NG sync upstream
+
+# Fast-forwards master (a pure mirror of rehlds/ReHLDS) and reports how far
+# nostalgia is behind it. Rebasing nostalgia stays a manual step on purpose
+# (see ng/README.md).
+#
+# If upstream ever changes files under .github/workflows, GITHUB_TOKEN is not
+# allowed to push them. Add a SYNC_TOKEN secret (PAT with contents+workflow)
+# and this job uses it automatically.
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: nostalgia
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Fast-forward master
+        run: |
+          git remote add upstream https://github.com/rehlds/ReHLDS.git
+          git fetch -q upstream master
+          # A plain (non-forced) push is rejected unless it is a fast-forward.
+          git push origin upstream/master:refs/heads/master
+
+      - name: Compute distance
+        id: dist
+        run: |
+          base=$(git merge-base HEAD upstream/master)
+          echo "behind=$(git rev-list --count $base..upstream/master)" >> "$GITHUB_OUTPUT"
+          echo "base=$(git rev-parse --short=7 $base)" >> "$GITHUB_OUTPUT"
+          echo "patches=$(git rev-list --count --no-merges $base..HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Summary
+        run: |
+          echo "nostalgia is based on \`${{ steps.dist.outputs.base }}\`: ${{ steps.dist.outputs.behind }} upstream commits behind, ${{ steps.dist.outputs.patches }} patches on top." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep one open issue while behind
+        uses: actions/github-script@v8
+        env:
+          BEHIND: ${{ steps.dist.outputs.behind }}
+          BASE: ${{ steps.dist.outputs.base }}
+        with:
+          script: |
+            const behind = Number(process.env.BEHIND);
+            const { data: open } = await github.rest.issues.listForRepo({
+              ...context.repo, state: 'open', labels: 'upstream-sync', per_page: 1 });
+            const body = `nostalgia is based on upstream \`${process.env.BASE}\` and is **${behind}** upstream commits behind.\n\n` +
+              'Rebase: `git fetch upstream && git rebase upstream/master`, bump `ng/VERSION` if the patches changed, then `ng/release.sh`.';
+            if (behind === 0) {
+              for (const i of open) await github.rest.issues.update({ ...context.repo, issue_number: i.number, state: 'closed' });
+            } else if (open.length) {
+              await github.rest.issues.update({ ...context.repo, issue_number: open[0].number, body });
+            } else {
+              await github.rest.issues.create({ ...context.repo, title: 'nostalgia is behind upstream', body, labels: ['upstream-sync'] });
+            }

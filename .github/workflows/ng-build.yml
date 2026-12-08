@@ -1,0 +1,118 @@
+name: NG build
+
+# Linux build of the Nostalgia Gamers fork on GitHub-hosted runners, with the
+# same toolchain as upstream's Linux job. Upstream's own build.yml is left
+# untouched (so rebases never conflict) and is disabled in Actions.
+#
+# Pushing a tag vX.Y.Z+<upstream sha> (see ng/release.sh) publishes a release.
+on:
+  push:
+    branches: [ nostalgia ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ nostalgia ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ng-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    container: debian:11-slim
+    steps:
+      - name: Install dependencies
+        run: |
+          # Debian 11 is past LTS: base suites from archive.debian.org, the
+          # security suite pinned to its last snapshot (as upstream CI does).
+          cat > /etc/apt/sources.list <<'SRC'
+          deb http://archive.debian.org/debian bullseye main
+          deb http://archive.debian.org/debian bullseye-updates main
+          SRC
+          apt-get -o Acquire::Check-Valid-Until=false update
+          apt-get install -y --no-install-recommends ca-certificates
+          echo 'deb https://snapshot-cloudflare.debian.org/archive/debian-security/20260831T000000Z bullseye-security main' > /etc/apt/sources.list.d/bullseye-security.list
+          apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Retries=5 update
+          apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+            gcc-multilib g++-multilib build-essential \
+            libc6-dev libc6-dev-i386 git cmake rsync g++ gcc
+
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0   # appversion.sh counts commits
+
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Build and run unit tests
+        shell: bash
+        run: |
+          rm -rf build && cmake -DCMAKE_BUILD_TYPE=Unittests -B build && cmake --build build -j8
+          retVal=0
+          export LD_LIBRARY_PATH="rehlds/lib/linux32:$LD_LIBRARY_PATH"
+          ./build/rehlds/engine_i486 2> /dev/null > result.log || retVal=$?
+          cat result.log
+          # 0 = passed, 3 = passed with warnings (same rule as upstream CI)
+          if [ $retVal -ne 0 ] && [ $retVal -ne 3 ]; then
+            echo "Unit tests failed, exit code $retVal"
+            exit 1
+          fi
+
+      - name: Build
+        run: rm -rf build && cmake -B build && cmake --build build -j8
+
+      - name: Package
+        run: |
+          mkdir -p publish/bin/linux32/valve/dlls publish/hlsdk
+          rsync -a rehlds/common/ publish/hlsdk/common/
+          rsync -a rehlds/dlls/ publish/hlsdk/dlls/
+          rsync -a rehlds/pm_shared/ publish/hlsdk/pm_shared/
+          rsync -a rehlds/public/ publish/hlsdk/public/ --exclude rehlds/
+          rsync -a rehlds/public/rehlds/ publish/hlsdk/engine
+          mv rehlds/version/appversion.h publish/appversion.h
+          mv build/rehlds/engine_i486.so publish/bin/linux32/
+          mv build/rehlds/dedicated/hlds_linux publish/bin/linux32/
+          mv build/rehlds/HLTV/Console/hltv publish/bin/linux32/
+          mv build/rehlds/HLTV/Core/core.so publish/bin/linux32/
+          mv build/rehlds/HLTV/Proxy/proxy.so publish/bin/linux32/
+          mv build/rehlds/HLTV/DemoPlayer/demoplayer.so publish/bin/linux32/
+          mv build/rehlds/HLTV/Director/director.so publish/bin/linux32/valve/dlls/
+          mv build/rehlds/filesystem/FileSystem_Stdio/filesystem_stdio.so publish/bin/linux32/
+
+      - name: GLIBC/ABI compat test
+        shell: bash
+        run: |
+          cd publish/bin/linux32
+          bash "$GITHUB_WORKSPACE/rehlds/version/glibc_test.sh" \
+            engine_i486.so hlds_linux hltv core.so proxy.so demoplayer.so \
+            valve/dlls/director.so filesystem_stdio.so
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: linux32
+          path: publish/*
+
+  release:
+    needs: linux
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: linux32
+          path: publish
+
+      - name: Archive
+        run: tar -C publish -czf "rehlds-${GITHUB_REF_NAME}-linux32.tar.gz" .
+
+      # The tag is vX.Y.Z+<upstream sha>: the part after "+" is the upstream
+      # rehlds/ReHLDS commit this build is based on.
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: rehlds-*-linux32.tar.gz
+          generate_release_notes: true
